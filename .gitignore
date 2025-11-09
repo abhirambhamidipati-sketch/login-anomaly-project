@@ -1,0 +1,7 @@
+﻿# project ignores
+venv/
+data/
+models/
+plots/
+*.pyc
+__pycache__/
