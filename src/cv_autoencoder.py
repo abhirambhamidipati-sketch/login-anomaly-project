@@ -1,7 +1,10 @@
 # src/cv_autoencoder.py
 """
-Cross-validate a simple dense autoencoder (PyTorch) on merged user-day features.
-Saves final model and scaler to models/cv_ae/
+CV for Autoencoder + save per-feature reconstruction errors for final model.
+Saves:
+ - models/cv_ae/ae_final.pth
+ - models/cv_ae/scaler_ae_final.joblib
+ - data/ae_recon_error_user_day.parquet (columns: user, day, recon_<feature1>, recon_<feature2>, ...)
 """
 import os, numpy as np, pandas as pd, joblib, time
 from sklearn.preprocessing import StandardScaler
@@ -15,6 +18,7 @@ FEAT = 'data/features_user_day_full.parquet'
 RED = 'data/redteam_user_day.parquet'
 OUT = 'models/cv_ae'
 os.makedirs(OUT, exist_ok=True)
+os.makedirs('data', exist_ok=True)
 
 # --- load data
 df = pd.read_parquet(FEAT)
@@ -32,23 +36,15 @@ X_all = df[feature_cols].fillna(0).values
 y_all = df['is_attack'].values
 groups = df['user'].values
 
-# --- simple autoencoder model
+# --- simple autoencoder
 class AE(nn.Module):
     def __init__(self, n_in, latent=8):
         super().__init__()
-        self.enc = nn.Sequential(
-            nn.Linear(n_in, max(32, n_in*2)),
-            nn.ReLU(),
-            nn.Linear(max(32, n_in*2), latent)
-        )
-        self.dec = nn.Sequential(
-            nn.Linear(latent, max(32, n_in*2)),
-            nn.ReLU(),
-            nn.Linear(max(32, n_in*2), n_in)
-        )
+        hidden = max(32, n_in*2)
+        self.enc = nn.Sequential(nn.Linear(n_in, hidden), nn.ReLU(), nn.Linear(hidden, latent))
+        self.dec = nn.Sequential(nn.Linear(latent, hidden), nn.ReLU(), nn.Linear(hidden, n_in))
     def forward(self, x):
-        z = self.enc(x)
-        return self.dec(z)
+        return self.dec(self.enc(x))
 
 def train_epoch(model, loader, optim, loss_fn, device):
     model.train()
@@ -63,13 +59,16 @@ def train_epoch(model, loader, optim, loss_fn, device):
         total_loss += float(loss.item()) * xb.size(0)
     return total_loss / len(loader.dataset)
 
-def get_recon_errors(model, X, device):
+def get_recon_errors_per_feature(model, X, device):
     model.eval()
     with torch.no_grad():
         X_t = torch.from_numpy(X.astype('float32')).to(device)
         recon = model(X_t).cpu().numpy()
-    errs = ((recon - X)**2).mean(axis=1)
-    return errs
+    # per-feature MSE (vector)
+    per_feature_err = (recon - X)**2  # shape (n_rows, n_features)
+    # also compute row-wise mean error
+    row_err = per_feature_err.mean(axis=1)
+    return row_err, per_feature_err
 
 # --- CV settings
 n_splits = min(3, max(2, len(np.unique(groups))))
@@ -99,17 +98,17 @@ for train_idx, val_idx in gkf.split(X_all, y_all, groups):
     loss_fn = nn.MSELoss()
     loader = DataLoader(TensorDataset(torch.from_numpy(Xtr_s.astype('float32'))), batch_size=32, shuffle=True)
 
-    # train a small number of epochs (small mock, quick)
+    # train
     epochs = 25
     for epoch in range(epochs):
-        train_loss = train_epoch(model, loader, optim, loss_fn, device)
+        _ = train_epoch(model, loader, optim, loss_fn, device)
 
     # recon errors on val
-    errs = get_recon_errors(model, Xv_s, device)
+    errs_row, _ = get_recon_errors_per_feature(model, Xv_s, device)
     if yv.sum() == 0:
         ap = float('nan')
     else:
-        ap = average_precision_score(yv, errs)
+        ap = average_precision_score(yv, errs_row)
     aps.append(ap)
     print(f'Fold {fold}: val_size={len(val_idx)}, pos={int(yv.sum())}, AP={ap}')
 
@@ -117,7 +116,7 @@ for train_idx, val_idx in gkf.split(X_all, y_all, groups):
 mean_ap = np.nanmean(aps)
 print('Mean AP across folds:', mean_ap)
 
-# train final AE on all data with same pipeline and save
+# Train final AE on ALL data and save per-feature errors
 scaler_all = StandardScaler().fit(X_all)
 X_all_s = scaler_all.transform(X_all)
 n_in = X_all_s.shape[1]
@@ -128,7 +127,22 @@ loader_all = DataLoader(TensorDataset(torch.from_numpy(X_all_s.astype('float32')
 for epoch in range(30):
     _ = train_epoch(final_model, loader_all, optim, loss_fn, device)
 
-# save model and scaler
+# compute per-feature recon errors on all rows
+row_errs, per_feat_errs = get_recon_errors_per_feature(final_model, X_all_s, device)
+# save per-feature errors into parquet with user/day keys
+cols = ['user','day'] + [f'recon_{c}' for c in feature_cols]
+df_err = pd.DataFrame(columns=cols)
+df_err['user'] = df['user'].values
+df_err['day'] = df['day'].values
+# per_feat_errs currently on scaled space; it's fine for relative ranking
+for i, c in enumerate(feature_cols):
+    df_err[f'recon_{c}'] = per_feat_errs[:, i].astype(float)
+out_path = 'data/ae_recon_error_user_day.parquet'
+df_err.to_parquet(out_path, index=False)
+
+# save model & scaler
 torch.save(final_model.state_dict(), os.path.join(OUT, 'ae_final.pth'))
 joblib.dump(scaler_all, os.path.join(OUT, 'scaler_ae_final.joblib'))
+
 print('Saved AE model and scaler to', OUT)
+print('Saved per-feature AE recon errors to', out_path)

@@ -1,0 +1,108 @@
+# app/app.py
+import os, time, subprocess, json
+import pandas as pd
+import streamlit as st
+from pathlib import Path
+
+st.set_page_config(page_title="Login Anomaly Detector", layout="wide")
+
+DATA_SCORES = Path("data/anomaly_scores_ensemble.parquet")
+MANIFEST = Path("models/ensemble/manifest.json")
+PLOTS_DIR = Path("plots")
+
+st.title("🔍 Login Anomaly Detector — Dashboard")
+
+# Top row: quick metrics
+col1, col2, col3 = st.columns([1,1,2])
+if DATA_SCORES.exists():
+    df = pd.read_parquet(DATA_SCORES)
+    n_rows = len(df)
+    n_anom = int(df['is_anomaly_ensemble'].sum()) if 'is_anomaly_ensemble' in df.columns else 0
+    col1.metric("User-days", f"{n_rows:,}")
+    col2.metric("Anomalies (top flagged)", f"{n_anom}")
+else:
+    st.warning("No ensemble scores found. Run src/train_ensemble.py first.")
+    df = pd.DataFrame()
+
+# Model manifest info
+with col3:
+    st.markdown("### Model manifest")
+    if MANIFEST.exists():
+        manifest = json.loads(MANIFEST.read_text())
+        st.json(manifest)
+    else:
+        st.info("No manifest found (models/ensemble/manifest.json)")
+
+# Model selector
+model_choice = st.selectbox("Select model scores to display", ["ensemble","ae","if"])
+if not df.empty:
+    # choose score column
+    score_col = "ensemble_score"
+    if model_choice == "ae" and "ae_err" in df.columns:
+        score_col = "ae_err"
+    if model_choice == "if" and "if_score" in df.columns:
+        score_col = "if_score"
+
+    # filters
+    user_filter = st.text_input("Filter by user (substring)", "")
+    min_score = st.slider("Minimum score", float(df[score_col].min()), float(df[score_col].max()), float(df[score_col].min()))
+
+    display_df = df.copy()
+    if user_filter:
+        display_df = display_df[display_df['user'].str.contains(user_filter, na=False)]
+    display_df = display_df[display_df[score_col] >= min_score]
+
+    st.markdown("### Top anomalies")
+    top_n = st.number_input("Show top N", min_value=1, max_value=100, value=10)
+    st.dataframe(display_df.sort_values(score_col, ascending=False).head(top_n).reset_index(drop=True))
+
+    # per-row explanation using actual recon_<feature> columns if present
+    st.markdown("### Explain selected anomaly (AE recon errors + feature z-scores)")
+    sel_idx = st.number_input("Select row index from displayed table (0 = top)", min_value=0, max_value=max(0, len(display_df)-1), value=0)
+    if len(display_df)>0:
+        chosen = display_df.sort_values(score_col, ascending=False).head(top_n).iloc[sel_idx]
+        st.write("User:", chosen['user'], "Day:", chosen['day'])
+
+        # If per-feature recon columns exist, show them (sorted)
+        recon_cols = [c for c in df.columns if c.startswith('recon_')]
+        if len(recon_cols) > 0:
+            recon_vals = chosen[recon_cols].sort_values(ascending=False)
+            st.markdown("#### Autoencoder per-feature reconstruction error (top features)")
+            st.bar_chart(recon_vals.head(12))
+
+        # Also show z-scores for features (helpful for IF explainability)
+        numeric = [c for c in df.columns if c not in ['user','day','is_attack','is_anomaly_ensemble','if_score','ae_err','if_z','ae_z','ensemble_score'] and not c.startswith('recon_')]
+        if len(numeric) > 0:
+            med = df[numeric].median()
+            std = df[numeric].std(ddof=0)
+            z = ((chosen[numeric] - med) / (std + 1e-12)).abs().sort_values(ascending=False).head(8)
+            st.markdown("#### Feature z-score deviations (absolute)")
+            st.bar_chart(z)
+
+# show plots if available
+st.sidebar.markdown("## Visuals")
+if (PLOTS_DIR/"pr_curve.png").exists():
+    st.sidebar.image(str(PLOTS_DIR/"pr_curve.png"), use_column_width=True)
+if (PLOTS_DIR/"score_histogram.png").exists():
+    st.sidebar.image(str(PLOTS_DIR/"score_histogram.png"), use_column_width=True)
+
+# Auto-train scaffolding
+st.sidebar.markdown("---")
+st.sidebar.markdown("## Auto-Train")
+if st.sidebar.button("🔁 Start Auto-Train"):
+    run_id = time.strftime("%Y%m%d_%H%M%S")
+    outdir = f"models/auto_train_{run_id}"
+    Path(outdir).mkdir(parents=True, exist_ok=True)
+    (Path(outdir)/"job.json").write_text('{"status":"started","run_id":"%s"}' % run_id)
+    subprocess.Popen(["python", "src/auto_train_script.py", "--outdir", outdir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    st.sidebar.success("Auto-Train started (background). Refresh job list to see status.")
+
+# list training jobs
+st.sidebar.markdown("### Training Jobs")
+for d in sorted(Path("models").glob("auto_train_*"), reverse=True):
+    done = (d/"done.txt").exists()
+    st.sidebar.write(d.name, " — ", "Done" if done else "Running")
+
+st.sidebar.markdown("---")
+st.sidebar.markdown("Streamlit controls")
+st.sidebar.caption("Run `streamlit run app/app.py` to start this app.")
